@@ -4,6 +4,8 @@ from PyQt6 import QtWidgets
 
 from beeref.widgets.settings import (
     ArrangeGapWidget,
+    AutosaveEnabledWidget,
+    AutosaveIntervalWidget,
     ConfirmCloseUnsavedWidget,
     ImageStorageFormatWidget,
     SettingsDialog,
@@ -131,3 +133,71 @@ def test_settings_dialog_on_restore_defaults(msg_mock, settings, view):
     assert settings.valueOrDefault('Items/image_storage_format') == 'best'
     assert settings.valueOrDefault('Items/arrange_gap') == 0
     assert settings.valueOrDefault('Save/confirm_close_unsaved') is True
+
+
+def test_autosave_enabled_initialises_input_from_settings(settings, view):
+    settings.setValue('Save/autosave_enabled', False)
+    widget = AutosaveEnabledWidget()
+    assert widget.input.isChecked() is False
+
+
+def test_autosave_enabled_sets_title_when_not_edited(settings, view):
+    widget = AutosaveEnabledWidget()
+    assert widget.title() == 'Autosave:'
+
+
+def test_autosave_enabled_sets_title_when_edited(settings, view):
+    settings.setValue('Save/autosave_enabled', False)
+    widget = AutosaveEnabledWidget()
+    assert widget.title() == 'Autosave: ✎'
+
+
+def test_autosave_enabled_saves_change(settings, view):
+    settings.setValue('Save/autosave_enabled', True)
+    widget = AutosaveEnabledWidget()
+    widget.set_value(False)
+    assert settings.valueOrDefault('Save/autosave_enabled') is False
+    assert widget.title() == 'Autosave: ✎'
+
+
+def test_autosave_enabled_on_restore_defaults(settings, view):
+    widget = AutosaveEnabledWidget()
+    widget.set_value(False)
+    settings.setValue('Save/autosave_enabled', True)
+    widget.on_restore_defaults()
+    assert widget.input.isChecked() is True
+    assert widget.title() == 'Autosave:'
+
+
+def test_autosave_interval_initialises_input_from_settings(settings, view):
+    settings.setValue('Save/autosave_interval', 10)
+    widget = AutosaveIntervalWidget()
+    assert widget.input.value() == 10
+
+
+def test_autosave_interval_sets_title_when_not_edited(settings, view):
+    widget = AutosaveIntervalWidget()
+    assert widget.title() == 'Autosave Interval (minutes):'
+
+
+def test_autosave_interval_sets_title_when_edited(settings, view):
+    settings.setValue('Save/autosave_interval', 10)
+    widget = AutosaveIntervalWidget()
+    assert widget.title() == 'Autosave Interval (minutes): ✎'
+
+
+def test_autosave_interval_saves_change(settings, view):
+    settings.setValue('Save/autosave_interval', 5)
+    widget = AutosaveIntervalWidget()
+    widget.set_value(10)
+    assert settings.valueOrDefault('Save/autosave_interval') == 10
+    assert widget.title() == 'Autosave Interval (minutes): ✎'
+
+
+def test_autosave_interval_on_restore_defaults(settings, view):
+    widget = AutosaveIntervalWidget()
+    widget.set_value(10)
+    settings.setValue('Save/autosave_interval', 5)
+    widget.on_restore_defaults()
+    assert widget.input.value() == 5
+    assert widget.title() == 'Autosave Interval (minutes):'

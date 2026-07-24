@@ -101,6 +101,7 @@ class CommandlineArgs:
 class BeeSettingsEvents(QtCore.QObject):
     restore_defaults = QtCore.pyqtSignal()
     restore_keyboard_defaults = QtCore.pyqtSignal()
+    autosave_changed = QtCore.pyqtSignal()
 
 
 # We want to send and receive settings events globally, not per
@@ -110,12 +111,27 @@ class BeeSettingsEvents(QtCore.QObject):
 settings_events = BeeSettingsEvents()
 
 
+def _on_autosave_setting_changed(value):
+    settings_events.autosave_changed.emit()
+
+
 class BeeSettings(QtCore.QSettings):
 
     FIELDS = {
         'Save/confirm_close_unsaved': {
             'default': True,
             'cast': bool,
+        },
+        'Save/autosave_enabled': {
+            'default': True,
+            'cast': bool,
+            'post_save_callback': _on_autosave_setting_changed,
+        },
+        'Save/autosave_interval': {
+            'default': 5,
+            'cast': int,
+            'validate': lambda x: 1 <= x <= 120,
+            'post_save_callback': _on_autosave_setting_changed,
         },
         'Items/image_storage_format': {
             'default': 'best',

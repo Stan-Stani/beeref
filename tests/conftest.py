@@ -1,4 +1,5 @@
 import os.path
+import shutil
 import pytest
 import uuid
 
@@ -38,11 +39,13 @@ def commandline_args():
 @pytest.fixture(autouse=True)
 def settings(tmpdir):
     from beeref.config import BeeSettings
+    from beeref.fileio.autosave import get_recovery_dir
     dir_patcher = patch('beeref.config.BeeSettings.get_settings_dir',
                         return_value=tmpdir.dirname)
     dir_patcher.start()
     settings = BeeSettings()
     yield settings
+    shutil.rmtree(get_recovery_dir(settings), ignore_errors=True)
     settings.clear()
     dir_patcher.stop()
 

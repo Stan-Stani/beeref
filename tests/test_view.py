@@ -2,6 +2,7 @@ import os.path
 from pathlib import Path
 import shutil
 import sqlite3
+import time
 from unittest.mock import MagicMock, patch, mock_open
 
 from PyQt6 import QtCore, QtGui, QtWidgets
@@ -10,6 +11,7 @@ from PyQt6.QtCore import Qt
 from beeref import commands, widgets
 from beeref.actions import actions
 from beeref.config import logfile_name
+from beeref.fileio import autosave
 from beeref.items import BeePixmapItem, BeeTextItem
 from beeref.view import BeeGraphicsView
 
@@ -450,6 +452,214 @@ def test_on_action_save_when_no_filename(save_as_mock, view, imgfilename3x3):
     view.on_action_save()
     save_as_mock.assert_called_once_with()
     view.cancel_active_modes.assert_called_once_with()
+
+
+def test_do_save_waits_for_running_worker(view, tmpdir):
+    worker = MagicMock()
+    worker.isRunning.return_value = True
+    view.worker = worker
+    filename = os.path.join(tmpdir, 'test.bee')
+    view.do_save(filename, create_new=True)
+    worker.wait.assert_called_once_with()
+    view.worker.wait()
+
+
+def test_configure_autosave_timer_when_enabled(view):
+    view.settings.setValue('Save/autosave_enabled', True)
+    view.settings.setValue('Save/autosave_interval', 7)
+    view.configure_autosave_timer()
+    assert view.autosave_timer.isActive() is True
+    assert view.autosave_timer.interval() == 7 * 60 * 1000
+
+
+def test_configure_autosave_timer_when_disabled(view):
+    view.settings.setValue('Save/autosave_enabled', False)
+    view.configure_autosave_timer()
+    assert view.autosave_timer.isActive() is False
+
+
+def test_configure_autosave_timer_reacts_to_settings_change(view):
+    assert view.autosave_timer.isActive() is True
+    view.settings.setValue('Save/autosave_enabled', False)
+    assert view.autosave_timer.isActive() is False
+
+
+def test_on_autosave_timeout_when_disabled(view, tmpdir):
+    view.settings.setValue('Save/autosave_enabled', False)
+    view.filename = os.path.join(tmpdir, 'test.bee')
+    view.undo_stack.push(QtGui.QUndoCommand())
+    view.on_autosave_timeout()
+    assert hasattr(view, 'worker') is False
+
+
+def test_on_autosave_timeout_when_clean(view, tmpdir):
+    view.filename = os.path.join(tmpdir, 'test.bee')
+    view.on_autosave_timeout()
+    assert hasattr(view, 'worker') is False
+
+
+def test_on_autosave_timeout_skips_when_worker_running(view):
+    view.undo_stack.push(QtGui.QUndoCommand())
+    worker = MagicMock()
+    worker.isRunning.return_value = True
+    view.worker = worker
+    view.on_autosave_timeout()
+    assert view.worker is worker
+
+
+def test_on_autosave_timeout_saves_to_filename(view, qtbot, tmpdir):
+    root = os.path.dirname(__file__)
+    filename = os.path.join(tmpdir, 'test.bee')
+    shutil.copyfile(os.path.join(root, 'assets', 'test1item.bee'), filename)
+    view.filename = filename
+    view.undo_stack.push(QtGui.QUndoCommand())
+
+    view.on_autosave_timeout()
+    view.worker.wait()
+    qtbot.waitUntil(lambda: view.undo_stack.isClean() is True)
+
+
+def test_on_autosave_timeout_saves_to_recovery_file_when_untitled(
+        view, qtbot):
+    assert view.filename is None
+    view.undo_stack.push(QtGui.QUndoCommand())
+
+    view.on_autosave_timeout()
+    assert view.recovery_filename is not None
+    view.worker.wait()
+    qtbot.waitUntil(lambda: view.worker.isRunning() is False)
+    assert os.path.exists(view.recovery_filename) is True
+    assert view.undo_stack.isClean() is False
+
+
+def test_on_autosave_finished_when_errors(view):
+    view.filename = 'test.bee'
+    view.undo_stack.push(QtGui.QUndoCommand())
+    view.on_autosave_finished('test.bee', ['broken'])
+    assert view.undo_stack.isClean() is False
+
+
+def test_remove_recovery_file_when_set(view, tmpdir):
+    filename = os.path.join(tmpdir, 'recovery.bee')
+    open(filename, 'w').close()
+    view.recovery_filename = filename
+    view.remove_recovery_file()
+    assert view.recovery_filename is None
+    assert os.path.exists(filename) is False
+
+
+def test_remove_recovery_file_when_not_set(view):
+    view.recovery_filename = None
+    view.remove_recovery_file()
+    assert view.recovery_filename is None
+
+
+def test_check_for_recovery_files_when_none_found(view):
+    view.check_for_recovery_files()
+    assert view.recovery_filename is None
+
+
+@patch('PyQt6.QtWidgets.QMessageBox.question',
+       return_value=QtWidgets.QMessageBox.StandardButton.No)
+def test_check_for_recovery_files_discarded(msg_mock, view):
+    root = os.path.dirname(__file__)
+    filename = autosave.new_recovery_filename(view.settings)
+    shutil.copyfile(os.path.join(root, 'assets', 'test1item.bee'), filename)
+
+    view.check_for_recovery_files()
+    msg_mock.assert_called_once()
+    assert view.recovery_filename is None
+    assert os.path.exists(filename) is False
+
+
+@patch('PyQt6.QtWidgets.QMessageBox.question',
+       return_value=QtWidgets.QMessageBox.StandardButton.Yes)
+def test_check_for_recovery_files_recovered(msg_mock, view, qtbot):
+    root = os.path.dirname(__file__)
+    filename = autosave.new_recovery_filename(view.settings)
+    shutil.copyfile(os.path.join(root, 'assets', 'test1item.bee'), filename)
+    view.on_recovery_loading_finished = MagicMock()
+
+    view.check_for_recovery_files()
+    qtbot.waitUntil(lambda: view.on_recovery_loading_finished.called is True)
+    assert view.recovery_filename == filename
+    view.on_recovery_loading_finished.assert_called_once_with(filename, [])
+    assert os.path.exists(filename) is True
+
+
+@patch('PyQt6.QtWidgets.QMessageBox.question',
+       return_value=QtWidgets.QMessageBox.StandardButton.No)
+def test_check_for_recovery_files_discards_stale_files(msg_mock, view):
+    root = os.path.dirname(__file__)
+    older = autosave.new_recovery_filename(view.settings)
+    shutil.copyfile(os.path.join(root, 'assets', 'test1item.bee'), older)
+    newer = autosave.new_recovery_filename(view.settings)
+    shutil.copyfile(os.path.join(root, 'assets', 'test1item.bee'), newer)
+    now = time.time()
+    os.utime(older, (now - 100, now - 100))
+    os.utime(newer, (now, now))
+
+    view.check_for_recovery_files()
+    assert os.path.exists(older) is False
+
+
+def test_on_recovery_loading_finished_success(view):
+    view.recovery_filename = 'foo.bee'
+    view.on_action_fit_scene = MagicMock()
+    view.undo_stack.setClean()
+
+    view.on_recovery_loading_finished('foo.bee', [])
+    view.on_action_fit_scene.assert_called_once_with()
+    assert view.undo_stack.isClean() is False
+    assert view.filename is None
+    assert view.recovery_filename == 'foo.bee'
+
+
+@patch('PyQt6.QtWidgets.QMessageBox.warning')
+def test_on_recovery_loading_finished_error(warning_mock, view, tmpdir):
+    filename = os.path.join(tmpdir, 'foo.bee')
+    open(filename, 'w').close()
+    view.recovery_filename = filename
+
+    view.on_recovery_loading_finished(filename, ['broken'])
+    warning_mock.assert_called_once()
+    assert view.recovery_filename is None
+    assert os.path.exists(filename) is False
+
+
+def test_clear_scene_removes_recovery_file(view, tmpdir):
+    filename = os.path.join(tmpdir, 'recovery.bee')
+    open(filename, 'w').close()
+    view.recovery_filename = filename
+    view.undo_stack = MagicMock()
+
+    view.clear_scene()
+    assert view.recovery_filename is None
+    assert os.path.exists(filename) is False
+
+
+def test_on_saving_finished_removes_recovery_file(view, tmpdir):
+    recovery_filename = os.path.join(tmpdir, 'recovery.bee')
+    open(recovery_filename, 'w').close()
+    view.recovery_filename = recovery_filename
+
+    view.on_saving_finished(os.path.join(tmpdir, 'test.bee'), [])
+    assert view.recovery_filename is None
+    assert os.path.exists(recovery_filename) is False
+
+
+@patch('beeref.view.BeeGraphicsView.get_confirmation_unsaved_changes',
+       return_value=True)
+@patch('beeref.__main__.BeeRefApplication.quit')
+def test_on_action_quit_removes_recovery_file(
+        quit_mock, confirm_mock, view, tmpdir):
+    filename = os.path.join(tmpdir, 'recovery.bee')
+    open(filename, 'w').close()
+    view.recovery_filename = filename
+
+    view.on_action_quit()
+    assert view.recovery_filename is None
+    assert os.path.exists(filename) is False
 
 
 @patch('beeref.widgets.SceneToPixmapExporterDialog.exec')

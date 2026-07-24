@@ -4,6 +4,12 @@
 Added
 -----
 
+* Added autosave. BeeRef now periodically saves the current file on its
+  own; the interval and an on/off switch are in Settings ->
+  Miscellaneous. A scene that hasn't been saved to a file yet is
+  autosaved to a hidden recovery file instead, and BeeRef offers to
+  restore it the next time it starts, in case the application didn't
+  shut down cleanly.
 * Images now remember where they were pulled from. When an image is added
   from a file, dragged in from the web, or pasted from a browser, its
   origin (file path or URL) is saved with the image, shown on hover, and

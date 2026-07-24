@@ -186,6 +186,25 @@ class ConfirmCloseUnsavedWidget(SingleCheckboxGroup):
     KEY = 'Save/confirm_close_unsaved'
 
 
+class AutosaveEnabledWidget(SingleCheckboxGroup):
+    TITLE = 'Autosave:'
+    HELPTEXT = (
+        'Periodically save the current file automatically. A scene '
+        'that was never saved to a file is autosaved to a recovery '
+        'file instead, which BeeRef offers to restore the next time '
+        'it starts.')
+    LABEL = 'Enable autosave'
+    KEY = 'Save/autosave_enabled'
+
+
+class AutosaveIntervalWidget(IntegerGroup):
+    TITLE = 'Autosave Interval (minutes):'
+    HELPTEXT = ('How often the current file is autosaved.')
+    KEY = 'Save/autosave_interval'
+    MIN = 1
+    MAX = 120
+
+
 class SettingsDialog(QtWidgets.QDialog):
     def __init__(self, parent):
         super().__init__(parent)
@@ -197,6 +216,8 @@ class SettingsDialog(QtWidgets.QDialog):
         misc_layout = QtWidgets.QGridLayout()
         misc.setLayout(misc_layout)
         misc_layout.addWidget(ConfirmCloseUnsavedWidget(), 0, 0)
+        misc_layout.addWidget(AutosaveEnabledWidget(), 0, 1)
+        misc_layout.addWidget(AutosaveIntervalWidget(), 1, 1)
         tabs.addTab(misc, '&Miscellaneous')
 
         # Images & Items

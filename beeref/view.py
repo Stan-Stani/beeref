@@ -13,6 +13,7 @@
 # You should have received a copy of the GNU General Public License
 # along with BeeRef.  If not, see <https://www.gnu.org/licenses/>.
 
+from datetime import datetime
 from functools import partial
 import logging
 import os
@@ -23,9 +24,11 @@ from PyQt6.QtCore import Qt
 
 from beeref.actions import ActionsMixin, actions
 from beeref import commands
-from beeref.config import CommandlineArgs, BeeSettings, KeyboardSettings
+from beeref.config import (
+    CommandlineArgs, BeeSettings, KeyboardSettings, settings_events)
 from beeref import constants
 from beeref import fileio
+from beeref.fileio import autosave
 from beeref.fileio.errors import IMG_LOADING_ERROR_MSG
 from beeref.fileio.export import exporter_registry, ImagesToDirectoryExporter
 from beeref import widgets
@@ -67,6 +70,7 @@ class BeeGraphicsView(MainControlsMixin,
         self.undo_stack.cleanChanged.connect(self.on_undo_clean_changed)
 
         self.filename = None
+        self.recovery_filename = None
         self.previous_transform = None
         self.active_mode = None
 
@@ -82,6 +86,12 @@ class BeeGraphicsView(MainControlsMixin,
         self.control_target = self
         self.init_main_controls(main_window=parent)
 
+        self.autosave_timer = QtCore.QTimer(self)
+        self.autosave_timer.timeout.connect(self.on_autosave_timeout)
+        self.configure_autosave_timer()
+        settings_events.autosave_changed.connect(
+            self.configure_autosave_timer)
+
         # Load files given via command line
         if commandline_args.filenames:
             fn = commandline_args.filenames[0]
@@ -89,6 +99,8 @@ class BeeGraphicsView(MainControlsMixin,
                 self.open_from_file(fn)
             else:
                 self.do_insert_images(commandline_args.filenames)
+        else:
+            self.check_for_recovery_files()
 
         self.update_window_title()
 
@@ -174,6 +186,7 @@ class BeeGraphicsView(MainControlsMixin,
         self.scene.clear()
         self.undo_stack.clear()
         self.filename = None
+        self.remove_recovery_file()
         self.setTransform(QtGui.QTransform())
         self.sync_flip_view_action()
 
@@ -475,6 +488,63 @@ class BeeGraphicsView(MainControlsMixin,
         logger.debug('On items loaded: add queued items')
         self.scene.add_queued_items()
 
+    def check_for_recovery_files(self):
+        """Offer to restore the most recent autosaved scene that was
+        never given a real filename, left over from a previous session
+        that didn't shut down cleanly (crash, force quit, power loss).
+        Any older leftovers are discarded, since only one scene can be
+        open at a time."""
+
+        files = autosave.list_recovery_files(self.settings)
+        if not files:
+            return
+
+        latest, *stale = files
+        for f in stale:
+            logger.info(f'Discarding stale recovery file {f}')
+            autosave.remove_recovery_file(f)
+
+        mtime = datetime.fromtimestamp(os.path.getmtime(latest))
+        answer = QtWidgets.QMessageBox.question(
+            self,
+            'Recover unsaved changes?',
+            ('<p>BeeRef found a scene that was autosaved on '
+             f'{mtime:%Y-%m-%d %H:%M} but never saved to a file before '
+             'the application closed.</p>'
+             '<p>Do you want to recover it?</p>'),
+            QtWidgets.QMessageBox.StandardButton.Yes
+            | QtWidgets.QMessageBox.StandardButton.No)
+        if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+            autosave.remove_recovery_file(latest)
+            return
+
+        self.recovery_filename = latest
+        self.worker = fileio.ThreadedIO(fileio.load_bee, latest, self.scene)
+        self.worker.progress.connect(self.on_items_loaded)
+        self.worker.finished.connect(self.on_recovery_loading_finished)
+        self.progress = widgets.BeeProgressDialog(
+            f'Recovering {latest}',
+            worker=self.worker,
+            parent=self)
+        self.worker.start()
+
+    def on_recovery_loading_finished(self, filename, errors):
+        if errors:
+            QtWidgets.QMessageBox.warning(
+                self,
+                'Problem recovering unsaved changes',
+                ('<p>Problem recovering unsaved changes from %s</p>'
+                 '<p>The recovery file was not accessible or not a '
+                 'proper bee file, and has been discarded.</p>') % filename)
+            self.remove_recovery_file()
+        else:
+            self.scene.add_queued_items()
+            self.on_action_fit_scene()
+            # The scene has no real file of its own yet, so it's still
+            # unsaved as far as the user is concerned; keep the
+            # modified marker in the title bar.
+            self.undo_stack.resetClean()
+
     def on_loading_finished(self, filename, errors):
         if errors:
             QtWidgets.QMessageBox.warning(
@@ -534,8 +604,16 @@ class BeeGraphicsView(MainControlsMixin,
         else:
             self.filename = filename
             self.undo_stack.setClean()
+            # The scene now has a real file of its own; the recovery
+            # copy (if any) has served its purpose.
+            self.remove_recovery_file()
 
     def do_save(self, filename, create_new):
+        if getattr(self, 'worker', None) and self.worker.isRunning():
+            # An autosave is currently writing to this same file;
+            # let it finish first to avoid two writers on one database.
+            logger.debug('Waiting for pending autosave to finish...')
+            self.worker.wait()
         if not fileio.is_bee_file(filename):
             filename = f'{filename}.bee'
         self.worker = fileio.ThreadedIO(
@@ -564,6 +642,55 @@ class BeeGraphicsView(MainControlsMixin,
             self.on_action_save_as()
         else:
             self.do_save(self.filename, create_new=False)
+
+    def configure_autosave_timer(self):
+        if self.settings.valueOrDefault('Save/autosave_enabled'):
+            interval = self.settings.valueOrDefault('Save/autosave_interval')
+            self.autosave_timer.start(interval * 60 * 1000)
+        else:
+            self.autosave_timer.stop()
+
+    def remove_recovery_file(self):
+        if self.recovery_filename:
+            autosave.remove_recovery_file(self.recovery_filename)
+            self.recovery_filename = None
+
+    def on_autosave_timeout(self):
+        if not self.settings.valueOrDefault('Save/autosave_enabled'):
+            return
+        if self.undo_stack.isClean():
+            return
+        if getattr(self, 'worker', None) and self.worker.isRunning():
+            logger.debug(
+                'A save/load is already in progress; skipping autosave')
+            return
+
+        if self.filename:
+            filename = self.filename
+            create_new = False
+        else:
+            # Scene was never saved to a real file; keep autosaving it
+            # to a recovery file so a crash doesn't lose it entirely.
+            if not self.recovery_filename:
+                self.recovery_filename = autosave.new_recovery_filename(
+                    self.settings)
+            filename = self.recovery_filename
+            # The recovery file may not exist on disk yet on its first
+            # autosave tick, so it needs its schema set up from scratch.
+            create_new = not os.path.exists(filename)
+
+        logger.debug(f'Autosaving to {filename}...')
+        self.worker = fileio.ThreadedIO(
+            fileio.save_bee, filename, self.scene, create_new=create_new)
+        self.worker.finished.connect(self.on_autosave_finished)
+        self.worker.start()
+
+    def on_autosave_finished(self, filename, errors):
+        if errors:
+            logger.info(f'Autosave to {filename} failed: {errors}')
+        elif filename == self.filename:
+            logger.debug(f'Autosave to {filename} finished')
+            self.undo_stack.setClean()
 
     def on_action_export_scene(self):
         directory = os.path.dirname(self.filename) if self.filename else None
@@ -643,6 +770,7 @@ class BeeGraphicsView(MainControlsMixin,
         confirm = self.get_confirmation_unsaved_changes(
             'There are unsaved changes. Are you sure you want to quit?')
         if confirm:
+            self.remove_recovery_file()
             logger.info('User quit. Exiting...')
             self.app.quit()
 

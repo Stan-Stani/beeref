@@ -158,6 +158,43 @@ def test_settings_recent_files_update_existing(settings):
         os.path.abspath('bar.bee')]
 
 
+def test_settings_autosave_enabled_default(settings):
+    assert settings.valueOrDefault('Save/autosave_enabled') is True
+
+
+def test_settings_autosave_interval_default(settings):
+    assert settings.valueOrDefault('Save/autosave_interval') == 5
+
+
+def test_settings_autosave_interval_gets_default_when_out_of_range(settings):
+    settings.setValue('Save/autosave_interval', 0)
+    assert settings.valueOrDefault('Save/autosave_interval') == 5
+    settings.setValue('Save/autosave_interval', 121)
+    assert settings.valueOrDefault('Save/autosave_interval') == 5
+
+
+def test_settings_autosave_enabled_emits_autosave_changed(settings):
+    from beeref.config import settings_events
+    callback = MagicMock()
+    settings_events.autosave_changed.connect(callback)
+    try:
+        settings.setValue('Save/autosave_enabled', False)
+        callback.assert_called_once()
+    finally:
+        settings_events.autosave_changed.disconnect(callback)
+
+
+def test_settings_autosave_interval_emits_autosave_changed(settings):
+    from beeref.config import settings_events
+    callback = MagicMock()
+    settings_events.autosave_changed.connect(callback)
+    try:
+        settings.setValue('Save/autosave_interval', 10)
+        callback.assert_called_once()
+    finally:
+        settings_events.autosave_changed.disconnect(callback)
+
+
 def test_settings_recent_files_update_respects_max_num(settings):
     for i in range(15):
         settings.update_recent_files(f'{i}.bee')
