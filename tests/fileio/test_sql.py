@@ -9,7 +9,7 @@ import pytest
 
 from beeref.fileio import schema, is_bee_file
 from beeref.fileio.errors import BeeFileIOError
-from beeref.fileio.sql import SQLiteIO
+from beeref.fileio.sql import SQLiteIO, image_from_bytes
 from beeref.items import BeePixmapItem, BeeTextItem, BeeErrorItem
 
 
@@ -596,6 +596,64 @@ def test_sqliteio_read_reads_readonly_pixmap_item(tmpfile, view, imgdata3x3):
     assert item.opacity() == 1
     assert item.grayscale is False
     assert view.scene.items_to_add.empty() is True
+
+
+def insert_pixmap_items(tmpfile, imgdata, datas):
+    io = SQLiteIO(tmpfile, MagicMock(), create_new=True)
+    io.create_schema_on_new()
+    for i, data in enumerate(datas, start=1):
+        io.ex('INSERT INTO items '
+              '(type, x, y, z, scale, rotation, flip, data) '
+              'VALUES (?, ?, ?, ?, ?, ?, ?, ?) ',
+              ('pixmap', 0, 0, 0, 1, 0, 1, json.dumps(data)))
+        io.ex('INSERT INTO sqlar (item_id, data) VALUES (?, ?)',
+              (i, imgdata))
+    io.connection.commit()
+    del io
+
+
+def test_sqliteio_read_decodes_identical_images_once(
+        tmpfile, view, imgdata3x3):
+    insert_pixmap_items(tmpfile, imgdata3x3, [{}, {}])
+    io = SQLiteIO(tmpfile, view.scene, readonly=True)
+    with patch('beeref.fileio.sql.image_from_bytes',
+               wraps=image_from_bytes) as decode_mock:
+        io.read()
+    decode_mock.assert_called_once_with(imgdata3x3)
+    view.scene.add_queued_items()
+    items = view.scene.items()
+    assert len(items) == 2
+    assert all(item.width == 3 for item in items)
+
+
+def test_sqliteio_read_precomputes_lineart(tmpfile, view, imgdata3x3):
+    insert_pixmap_items(tmpfile, imgdata3x3, [
+        {'lineart': True, 'lineart_threshold': 100,
+         'lineart_color': [0, 255, 0]}])
+    io = SQLiteIO(tmpfile, view.scene, readonly=True)
+    io.read()
+    with patch('beeref.items.BeePixmapItem.apply_lineart') as lineart_mock:
+        view.scene.add_queued_items()
+    # Computed while reading, not again when adding the item:
+    lineart_mock.assert_not_called()
+    item = view.scene.items()[0]
+    assert item.lineart is True
+    expected = BeePixmapItem.apply_lineart(
+        item.pixmap().toImage(), 100, QtGui.QColor(0, 255, 0))
+    assert (item.display_pixmap().toImage()
+            == QtGui.QPixmap.fromImage(expected).toImage())
+
+
+def test_sqliteio_read_lineart_on_grayscale(tmpfile, view, imgdata3x3):
+    insert_pixmap_items(tmpfile, imgdata3x3, [
+        {'lineart': True, 'grayscale': True}])
+    io = SQLiteIO(tmpfile, view.scene, readonly=True)
+    io.read()
+    view.scene.add_queued_items()
+    item = view.scene.items()[0]
+    assert item.grayscale is True
+    assert item.lineart is True
+    assert item._lineart_pixmap is not None
 
 
 def test_sqliteio_read_reads_readonly_pixmap_item_error(tmpfile, view):

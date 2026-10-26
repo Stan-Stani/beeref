@@ -23,6 +23,7 @@ https://www.sqlite.org/appfileformat.html
 https://www.sqlite.org/sqlar.html
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import os
@@ -31,7 +32,7 @@ import shutil
 import sqlite3
 import tempfile
 
-from PyQt6 import QtGui
+from PyQt6 import QtCore, QtGui
 
 from beeref import constants
 from beeref.items import BeePixmapItem, BeeErrorItem
@@ -46,6 +47,20 @@ def is_bee_file(path):
     """Check whether the file at the given path is a bee file."""
 
     return os.path.splitext(path)[1] == '.bee'
+
+
+def image_from_bytes(data):
+    """Decode image data into a QImage.
+
+    Uses QImageReader rather than QImage.fromData, since only the
+    former releases the GIL while decoding, which lets several images
+    be decoded in parallel.
+    """
+
+    buffer = QtCore.QBuffer()
+    buffer.setData(data)
+    buffer.open(QtCore.QIODevice.OpenModeFlag.ReadOnly)
+    return QtGui.QImageReader(buffer).read()
 
 
 def handle_sqlite_errors(func):
@@ -203,6 +218,35 @@ class SQLiteIO:
         if self.worker:
             self.worker.begin_processing.emit(len(rows))
 
+        # Decoding the embedded images is by far the slowest part of
+        # loading, so decode them in parallel (Qt releases the GIL while
+        # decoding) and hand them out in order as they finish. Identical
+        # images, e.g. a photo and its line art copy, are decoded once
+        # and share their pixel data. Line art overlays are computed in
+        # the same pool so the main thread doesn't have to.
+        rows = [row[:8] + (json.loads(row[8]), row[9]) for row in rows]
+        with ThreadPoolExecutor() as pool:
+            decoded = {}
+            lineart = {}
+            for row in rows:
+                if row[9] is None:
+                    continue
+                if row[9] not in decoded:
+                    decoded[row[9]] = pool.submit(image_from_bytes, row[9])
+                if BeePixmapItem.lineart_precomputable(row[8]):
+                    # The decode was submitted first, so it is never
+                    # stuck behind this task in the pool's queue.
+                    lineart[row[0]] = pool.submit(
+                        lambda img, data: BeePixmapItem.lineart_for_data(
+                            img.result(), data),
+                        decoded[row[9]], row[8])
+            try:
+                self._read_items(rows, decoded, lineart)
+            finally:
+                for future in [*decoded.values(), *lineart.values()]:
+                    future.cancel()
+
+    def _read_items(self, rows, decoded, lineart):
         for i, row in enumerate(rows):
             data = {
                 'save_id': row[0],
@@ -213,17 +257,18 @@ class SQLiteIO:
                 'scale': row[5],
                 'rotation': row[6],
                 'flip': row[7],
-                'data': json.loads(row[8]),
+                'data': row[8],
             }
 
             if data['type'] == 'pixmap':
-                item = BeePixmapItem(QtGui.QImage())
-                item.pixmap_from_bytes(row[9])
+                item = BeePixmapItem(decoded[row[9]].result())
                 if item.pixmap().isNull():
                     item = data['data']['text'] = (
                         f'Image could not be loaded: {item.filename}\n'
                         + IMG_LOADING_ERROR_MSG)
                     data['type'] = BeeErrorItem.TYPE
+                elif row[0] in lineart:
+                    data['lineart_image'] = lineart[row[0]].result()
                 data['item'] = item
 
             self.scene.add_item_later(data)
@@ -234,8 +279,6 @@ class SQLiteIO:
                 if self.worker.canceled:
                     self.worker.finished.emit('', [])
                     return
-                # Give main thread time to process items:
-                self.worker.msleep(10)
         if self.worker:
             self.worker.finished.emit(self.filename, [])
 

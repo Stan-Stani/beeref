@@ -164,6 +164,51 @@ def test_set_lineart_updates_settings(qapp, item):
     assert item.lineart_color == QtGui.QColor(0, 255, 0)
 
 
+def test_set_lineart_uses_given_image(qapp, item):
+    img = QtGui.QImage(10, 10, QtGui.QImage.Format.Format_ARGB32)
+    img.fill(QtGui.QColor(0, 255, 0))
+    with patch('beeref.items.BeePixmapItem.apply_lineart') as lineart_mock:
+        item.set_lineart(enabled=True, image=img)
+    lineart_mock.assert_not_called()
+    assert item.lineart is True
+    assert item.display_pixmap().toImage().pixelColor(0, 0) == (
+        QtGui.QColor(0, 255, 0))
+
+
+def test_set_lineart_ignores_given_image_when_disabled(qapp, item):
+    img = QtGui.QImage(10, 10, QtGui.QImage.Format.Format_ARGB32)
+    item.set_lineart(enabled=False, image=img)
+    assert item._lineart_pixmap is None
+
+
+@pytest.mark.parametrize('data,expected', [
+    ({}, False),
+    ({'lineart': True}, True),
+    ({'lineart': True, 'contrast': 1}, True),
+    ({'lineart': True, 'grayscale': True}, False),
+    ({'lineart': True, 'contrast': 1.5}, False),
+])
+def test_lineart_precomputable(data, expected):
+    assert bool(BeePixmapItem.lineart_precomputable(data)) is expected
+
+
+def test_lineart_for_data(qapp, imgfilename3x3):
+    img = QtGui.QImage(imgfilename3x3)
+    result = BeePixmapItem.lineart_for_data(
+        img, {'lineart_threshold': 100, 'lineart_color': [0, 255, 0]})
+    assert result == BeePixmapItem.apply_lineart(
+        img, 100, QtGui.QColor(0, 255, 0))
+
+
+def test_apply_lineart_partial_alpha_on_edge(qapp):
+    img = QtGui.QImage(1, 1, QtGui.QImage.Format.Format_RGB32)
+    img.setPixelColor(0, 0, QtGui.QColor(132, 132, 132))
+    result = BeePixmapItem.apply_lineart(img, 128, QtGui.QColor(255, 0, 255))
+    color = result.pixelColor(0, 0)
+    assert (color.red(), color.green(), color.blue()) == (255, 0, 255)
+    assert color.alpha() == round(255 * 4 / 8)
+
+
 def test_display_pixmap_uses_lineart_pixmap(qapp, item):
     item.lineart = True
     assert item.display_pixmap() is item._lineart_pixmap

@@ -145,6 +145,7 @@ class BeePixmapItem(BeeItemMixin, QtWidgets.QGraphicsPixmapItem):
     def create_from_data(self, **kwargs):
         item = kwargs.pop('item')
         data = kwargs.pop('data', {})
+        lineart_image = kwargs.pop('lineart_image', None)
         item.filename = item.filename or data.get('filename')
         item.set_source(item.source or data.get('source'))
         if 'crop' in data:
@@ -157,8 +158,29 @@ class BeePixmapItem(BeeItemMixin, QtWidgets.QGraphicsPixmapItem):
             threshold=data.get(
                 'lineart_threshold', self.LINEART_DEFAULT_THRESHOLD),
             color=QtGui.QColor(*data.get(
-                'lineart_color', self.LINEART_DEFAULT_COLOR)))
+                'lineart_color', self.LINEART_DEFAULT_COLOR)),
+            image=lineart_image)
         return item
+
+    @staticmethod
+    def lineart_precomputable(data):
+        """Whether the line art for an item with the given save data can
+        be computed straight from its original image, i.e. without
+        grayscale or contrast applied first."""
+        return (data.get('lineart', False)
+                and not data.get('grayscale', False)
+                and data.get('contrast', 1) == 1)
+
+    @classmethod
+    def lineart_for_data(cls, img, data):
+        """Line art for an item with the given save data, computed from
+        its original image. Only uses QImage, so it is safe to call
+        outside the main thread."""
+        return cls.apply_lineart(
+            img,
+            data.get('lineart_threshold', cls.LINEART_DEFAULT_THRESHOLD),
+            QtGui.QColor(*data.get('lineart_color',
+                                   cls.LINEART_DEFAULT_COLOR)))
 
     def __str__(self):
         size = self.pixmap().size()
@@ -298,8 +320,14 @@ class BeePixmapItem(BeeItemMixin, QtWidgets.QGraphicsPixmapItem):
     def lineart_color(self, value):
         self.set_lineart(color=value)
 
-    def set_lineart(self, enabled=None, threshold=None, color=None):
-        """Update one or more line art settings and recompute once."""
+    def set_lineart(self, enabled=None, threshold=None, color=None,
+                    image=None):
+        """Update one or more line art settings and recompute once.
+
+        :param image: Already computed line art for the new settings
+            (e.g. computed in the background while loading a file), to
+            use instead of recomputing it.
+        """
         logger.debug(
             f'Setting lineart for {self} to enabled={enabled} '
             f'threshold={threshold} color={color}')
@@ -309,7 +337,11 @@ class BeePixmapItem(BeeItemMixin, QtWidgets.QGraphicsPixmapItem):
             self._lineart_threshold = threshold
         if color is not None:
             self._lineart_color = QtGui.QColor(color)
-        self._update_lineart_pixmap()
+        if image is not None and self._lineart:
+            self._lineart_pixmap = QtGui.QPixmap.fromImage(image)
+            self.update()
+        else:
+            self._update_lineart_pixmap()
 
     @classmethod
     def apply_lineart(cls, img, threshold, color):
@@ -329,27 +361,22 @@ class BeePixmapItem(BeeItemMixin, QtWidgets.QGraphicsPixmapItem):
             if lum >= threshold + softness:
                 return 0
             return round(255 * (threshold + softness - lum) / softness)
-        alpha_lut = bytes(alpha_for(i) for i in range(256))
 
-        # Luminance via Qt's grayscale conversion (done in C), then the
-        # lookup table turns it into an alpha mask.
-        gray = img.convertToFormat(QtGui.QImage.Format.Format_Grayscale8)
-        ptr = gray.bits()
-        ptr.setsize(gray.sizeInBytes())
-        alpha_bytes = bytes(ptr).translate(alpha_lut)
-        alpha_img = QtGui.QImage(
-            alpha_bytes, gray.width(), gray.height(),
-            gray.bytesPerLine(),
-            QtGui.QImage.Format.Format_Grayscale8).copy()
-
-        # Solid tint masked by the luminance-derived alpha.
-        result = QtGui.QImage(
-            img.size(), QtGui.QImage.Format.Format_RGBA8888)
-        result.fill(QtGui.QColor(color.red(), color.green(), color.blue()))
-        result.setAlphaChannel(alpha_img)
+        # Luminance via Qt's grayscale conversion (done in C). Then,
+        # instead of touching every pixel again, reuse those luminance
+        # bytes as palette indices: a 256-entry colour table maps each
+        # luminance to the tint with the matching alpha.
+        result = img.convertToFormat(QtGui.QImage.Format.Format_Grayscale8)
+        result.reinterpretAsFormat(QtGui.QImage.Format.Format_Indexed8)
+        result.setColorTable([
+            QtGui.qRgba(color.red(), color.green(), color.blue(),
+                        alpha_for(i))
+            for i in range(256)])
 
         # Keep lines only where the source was opaque to begin with.
         if img.hasAlphaChannel():
+            result = result.convertToFormat(
+                QtGui.QImage.Format.Format_RGBA8888)
             painter = QtGui.QPainter(result)
             painter.setCompositionMode(
                 QtGui.QPainter.CompositionMode.CompositionMode_DestinationIn)
