@@ -4,6 +4,11 @@
 Added
 -----
 
+* BeeRef now warns when a file is already open in another BeeRef window,
+  including one of another user, and offers to open it read-only. If a
+  file was changed by someone else since it was opened, saving asks
+  whether to overwrite it or to save under a new name, and autosave
+  leaves the file alone.
 * Added autosave. BeeRef now periodically saves the current file on its
   own; the interval and an on/off switch are in Settings ->
   Miscellaneous. A scene that hasn't been saved to a file yet is

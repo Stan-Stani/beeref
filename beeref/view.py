@@ -69,6 +69,10 @@ class BeeGraphicsView(MainControlsMixin,
         self.undo_stack.canUndoChanged.connect(self.on_can_undo_changed)
         self.undo_stack.cleanChanged.connect(self.on_undo_clean_changed)
 
+        self.file_guard = None
+        self.pending_guard = None  # For the target of a running "Save As"
+        self.read_only = False
+        self.file_conflict = False
         self.filename = None
         self.recovery_filename = None
         self.previous_transform = None
@@ -138,7 +142,12 @@ class BeeGraphicsView(MainControlsMixin,
         else:
             name = os.path.basename(self.filename or '[Untitled]')
             clean = '' if clean else '*'
-            title = f'{name}{clean} - {constants.APPNAME}'
+            state = ''
+            if self.read_only:
+                state = ' [Read-only]'
+            elif self.file_conflict:
+                state = ' [Changed on disk]'
+            title = f'{name}{clean}{state} - {constants.APPNAME}'
         self.parent.setWindowTitle(title)
 
     def on_scene_changed(self, region):
@@ -185,10 +194,19 @@ class BeeGraphicsView(MainControlsMixin,
         self.cancel_active_modes()
         self.scene.clear()
         self.undo_stack.clear()
+        self.release_file()
         self.filename = None
         self.remove_recovery_file()
         self.setTransform(QtGui.QTransform())
         self.sync_flip_view_action()
+
+    def release_file(self):
+        """Let other BeeRef instances know we're done with the file."""
+        if self.file_guard:
+            self.file_guard.release()
+        self.file_guard = None
+        self.read_only = False
+        self.file_conflict = False
 
     def reset_previous_transform(self, toggle_item=None):
         if (self.previous_transform
@@ -509,7 +527,7 @@ class BeeGraphicsView(MainControlsMixin,
             self,
             'Recover unsaved changes?',
             ('<p>BeeRef found a scene that was autosaved on '
-             f'{mtime:%Y-%m-%d %H:%M} but never saved to a file before '
+             f'{mtime:%Y-%m-%d %H:%M} but not saved to a file before '
              'the application closed.</p>'
              '<p>Do you want to recover it?</p>'),
             QtWidgets.QMessageBox.StandardButton.Yes
@@ -546,6 +564,8 @@ class BeeGraphicsView(MainControlsMixin,
             self.undo_stack.resetClean()
 
     def on_loading_finished(self, filename, errors):
+        if errors or not filename:
+            self.release_file()
         if errors:
             QtWidgets.QMessageBox.warning(
                 self,
@@ -564,11 +584,46 @@ class BeeGraphicsView(MainControlsMixin,
         if confirm:
             self.open_from_file(filename)
 
+    def ask_open_locked_file(self, filename, holder):
+        """Returns 'read_only', 'edit' or None if canceled."""
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Icon.Warning)
+        box.setWindowTitle('File already open')
+        box.setText(f'"{os.path.basename(filename)}" is already open '
+                    f'in another BeeRef window (user: {holder}).')
+        box.setInformativeText(
+            'If both windows save changes, one of them will have to be '
+            'saved under a new name.')
+        read_only = box.addButton(
+            'Open Read-Only', QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+        edit = box.addButton(
+            'Edit Anyway', QtWidgets.QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton(QtWidgets.QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(read_only)
+        box.exec()
+        return {read_only: 'read_only', edit: 'edit'}.get(box.clickedButton())
+
     def open_from_file(self, filename):
+        """Returns False if the user decided against opening the file."""
         logger.info(f'Opening file {filename}')
+        guard = fileio.FileGuard(filename)
+        read_only = False
+        reopening = (self.file_guard is not None
+                     and self.file_guard.is_locked()
+                     and self.file_guard.guards(filename))
+        if not reopening and not guard.try_lock():
+            answer = self.ask_open_locked_file(filename, guard.holder())
+            if answer is None:
+                return False
+            read_only = answer == 'read_only'
+
         self.clear_scene()
+        if reopening:
+            guard.try_lock()
+        self.file_guard = guard
+        self.read_only = read_only
         self.worker = fileio.ThreadedIO(
-            fileio.load_bee, filename, self.scene)
+            fileio.load_bee, filename, self.scene, guard=guard)
         self.worker.progress.connect(self.on_items_loaded)
         self.worker.finished.connect(self.on_loading_finished)
         self.progress = widgets.BeeProgressDialog(
@@ -576,6 +631,7 @@ class BeeGraphicsView(MainControlsMixin,
             worker=self.worker,
             parent=self)
         self.worker.start()
+        return True
 
     def on_action_open(self):
         confirm = self.get_confirmation_unsaved_changes(
@@ -591,33 +647,46 @@ class BeeGraphicsView(MainControlsMixin,
             filter=f'{constants.APPNAME} File (*.bee)')
         if filename:
             filename = os.path.normpath(filename)
-            self.open_from_file(filename)
-            self.filename = filename
+            if self.open_from_file(filename):
+                self.filename = filename
 
     def on_saving_finished(self, filename, errors):
+        pending_guard = self.pending_guard
+        self.pending_guard = None
         if errors:
+            if pending_guard:
+                pending_guard.release()
             QtWidgets.QMessageBox.warning(
                 self,
                 'Problem saving file',
                 ('<p>Problem saving file %s</p>'
                  '<p>File/directory not accessible</p>') % filename)
         else:
+            if pending_guard:
+                self.release_file()
+                self.file_guard = pending_guard
+            self.read_only = False
+            self.file_conflict = False
             self.filename = filename
             self.undo_stack.setClean()
             # The scene now has a real file of its own; the recovery
             # copy (if any) has served its purpose.
             self.remove_recovery_file()
 
-    def do_save(self, filename, create_new):
+    def wait_for_autosave(self):
         if getattr(self, 'worker', None) and self.worker.isRunning():
             # An autosave is currently writing to this same file;
             # let it finish first to avoid two writers on one database.
             logger.debug('Waiting for pending autosave to finish...')
             self.worker.wait()
+
+    def do_save(self, filename, create_new):
+        self.wait_for_autosave()
         if not fileio.is_bee_file(filename):
             filename = f'{filename}.bee'
         self.worker = fileio.ThreadedIO(
-            fileio.save_bee, filename, self.scene, create_new=create_new)
+            fileio.save_bee, filename, self.scene, create_new=create_new,
+            guard=self.pending_guard or self.file_guard)
         self.worker.finished.connect(self.on_saving_finished)
         self.progress = widgets.BeeProgressDialog(
             f'Saving {filename}',
@@ -633,13 +702,77 @@ class BeeGraphicsView(MainControlsMixin,
             caption='Save file',
             directory=directory,
             filter=f'{constants.APPNAME} File (*.bee)')
-        if filename:
+        if filename and self.prepare_save_as(filename):
             self.do_save(filename, create_new=True)
+
+    def prepare_save_as(self, filename):
+        """Lock the target of a "Save As".
+
+        Returns False if it is open elsewhere and the user decided
+        against overwriting it.
+        """
+        if not fileio.is_bee_file(filename):
+            filename = f'{filename}.bee'
+        if (self.file_guard and self.file_guard.is_locked()
+                and self.file_guard.guards(filename)):
+            return True
+
+        guard = fileio.FileGuard(filename)
+        if not guard.try_lock():
+            answer = QtWidgets.QMessageBox.question(
+                self,
+                'File already open',
+                (f'<p>"{os.path.basename(filename)}" is open in another '
+                 f'BeeRef window (user: {guard.holder()}).</p>'
+                 '<p>Do you want to overwrite it anyway?</p>'),
+                QtWidgets.QMessageBox.StandardButton.Yes
+                | QtWidgets.QMessageBox.StandardButton.No,
+                QtWidgets.QMessageBox.StandardButton.No)
+            if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+                return False
+        self.pending_guard = guard
+        return True
+
+    def ask_save_conflict(self):
+        """Returns 'save_as', 'overwrite' or None if canceled."""
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Icon.Warning)
+        box.setWindowTitle('File changed on disk')
+        box.setText(f'"{os.path.basename(self.filename)}" was changed '
+                    'by someone else since you opened it.')
+        box.setInformativeText(
+            'Save your version under a new name to keep both. '
+            'Overwriting discards the other changes.')
+        save_as = box.addButton(
+            'Save As...', QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+        overwrite = box.addButton(
+            'Overwrite', QtWidgets.QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton(QtWidgets.QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(save_as)
+        box.exec()
+        return {save_as: 'save_as',
+                overwrite: 'overwrite'}.get(box.clickedButton())
+
+    def file_changed_on_disk(self):
+        # Our own autosave must not be mistaken for a foreign change
+        self.wait_for_autosave()
+        if self.file_guard and self.file_guard.changed():
+            self.file_conflict = True
+            self.update_window_title()
+        return self.file_conflict
 
     def on_action_save(self):
         self.cancel_active_modes()
-        if not self.filename:
+        if not self.filename or self.read_only:
             self.on_action_save_as()
+        elif self.file_changed_on_disk():
+            answer = self.ask_save_conflict()
+            if answer == 'save_as':
+                self.on_action_save_as()
+            elif answer == 'overwrite':
+                # Item ids in the changed file may no longer match ours,
+                # so it can't be updated in place.
+                self.do_save(self.filename, create_new=True)
         else:
             self.do_save(self.filename, create_new=False)
 
@@ -665,12 +798,21 @@ class BeeGraphicsView(MainControlsMixin,
                 'A save/load is already in progress; skipping autosave')
             return
 
-        if self.filename:
+        if (self.filename and not self.read_only
+                and not self.file_conflict and self.file_changed_on_disk()):
+            widgets.BeeNotification(
+                self,
+                'This file was changed by someone else.\n'
+                'Autosave paused. Save to choose what to keep.')
+
+        guard = None
+        if self.filename and not self.read_only and not self.file_conflict:
             filename = self.filename
             create_new = False
+            guard = self.file_guard
         else:
-            # Scene was never saved to a real file; keep autosaving it
-            # to a recovery file so a crash doesn't lose it entirely.
+            # There's no real file that we may write to; keep autosaving
+            # to a recovery file so a crash doesn't lose the scene entirely.
             if not self.recovery_filename:
                 self.recovery_filename = autosave.new_recovery_filename(
                     self.settings)
@@ -681,7 +823,8 @@ class BeeGraphicsView(MainControlsMixin,
 
         logger.debug(f'Autosaving to {filename}...')
         self.worker = fileio.ThreadedIO(
-            fileio.save_bee, filename, self.scene, create_new=create_new)
+            fileio.save_bee, filename, self.scene, create_new=create_new,
+            guard=guard)
         self.worker.finished.connect(self.on_autosave_finished)
         self.worker.start()
 
