@@ -4,6 +4,9 @@
 Added
 -----
 
+* Trackpads now work as usual on macOS: scroll with two fingers to pan in
+  any direction, pinch to zoom, or hold Command while scrolling to zoom.
+  Mouse wheels work as before.
 * BeeRef now warns when a file is already open in another BeeRef window,
   including one of another user, and offers to open it read-only. If a
   file was changed by someone else since it was opened, saving asks

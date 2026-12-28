@@ -50,6 +50,12 @@ class BeeGraphicsView(MainControlsMixin,
     ZOOM_MODE = 2
     SAMPLE_COLOR_MODE = 3
 
+    # Only touch devices report scroll phases; mouse wheels don't
+    TRACKPAD_PHASES = (Qt.ScrollPhase.ScrollBegin,
+                       Qt.ScrollPhase.ScrollUpdate,
+                       Qt.ScrollPhase.ScrollEnd,
+                       Qt.ScrollPhase.ScrollMomentum)
+
     def __init__(self, app, parent=None):
         super().__init__(parent)
         self.app = app
@@ -77,6 +83,7 @@ class BeeGraphicsView(MainControlsMixin,
         self.recovery_filename = None
         self.previous_transform = None
         self.active_mode = None
+        self.pinch_ref_point = None
 
         self.scene = BeeGraphicsScene(self.undo_stack)
         self.scene.changed.connect(self.on_scene_changed)
@@ -1154,6 +1161,18 @@ class BeeGraphicsView(MainControlsMixin,
         vscroll.setValue(int(vscroll.value() + delta.y()))
 
     def zoom(self, delta, anchor):
+        if delta == 0:
+            return
+        factor = 1 + abs(delta / 1000)
+        self.zoom_by_factor(factor if delta > 0 else 1 / factor, anchor)
+
+    def zoom_by_factor(self, factor, anchor, ref_point=None):
+        """Zoom while keeping a point of the scene fixed at the anchor.
+
+        :param anchor: Position in view coordinates
+        :param ref_point: The scene point to keep at the anchor. Defaults
+            to whatever is there now.
+        """
         if not self.scene.items():
             logger.debug('No items in scene; ignore zoom')
             return
@@ -1165,11 +1184,9 @@ class BeeGraphicsView(MainControlsMixin,
         # press position for zooming with Ctrl + Middle Drag
         anchor = QtCore.QPoint(round(anchor.x()),
                                round(anchor.y()))
-        ref_point = self.mapToScene(anchor)
-        if delta == 0:
-            return
-        factor = 1 + abs(delta / 1000)
-        if delta > 0:
+        if ref_point is None:
+            ref_point = self.mapToScene(anchor)
+        if factor > 1:
             if self.get_zoom_size(max) < 10000000:
                 self.scale(factor, factor)
             else:
@@ -1177,7 +1194,7 @@ class BeeGraphicsView(MainControlsMixin,
                 return
         else:
             if self.get_zoom_size(min) > 50:
-                self.scale(1/factor, 1/factor)
+                self.scale(factor, factor)
             else:
                 logger.debug('Minimum zoom size reached')
                 return
@@ -1185,7 +1202,49 @@ class BeeGraphicsView(MainControlsMixin,
         self.pan(self.mapFromScene(ref_point) - anchor)
         self.reset_previous_transform()
 
+    def viewportEvent(self, event):
+        if (event.type() == QtCore.QEvent.Type.NativeGesture
+                and self.native_gesture_event(event)):
+            return True
+        return super().viewportEvent(event)
+
+    def native_gesture_event(self, event):
+        """Pinch to zoom on a trackpad. Returns whether we handled it."""
+        gesture = event.gestureType()
+        if gesture == Qt.NativeGestureType.BeginNativeGesture:
+            # Sticking to one point for the whole pinch keeps rounding
+            # errors of the many tiny steps from adding up
+            self.pinch_ref_point = self.mapToScene(event.position().toPoint())
+        elif gesture == Qt.NativeGestureType.EndNativeGesture:
+            self.pinch_ref_point = None
+        elif gesture == Qt.NativeGestureType.ZoomNativeGesture:
+            if event.value():
+                self.zoom_by_factor(max(1 + event.value(), 0.1),
+                                    event.position(),
+                                    self.pinch_ref_point)
+        else:
+            return False
+        event.accept()
+        return True
+
+    def trackpad_scroll_event(self, event):
+        """Two-finger scrolling. Returns whether we handled it."""
+        if event.modifiers() == Qt.KeyboardModifier.NoModifier:
+            self.pan(-event.pixelDelta())
+        elif event.modifiers() == Qt.KeyboardModifier.ControlModifier:
+            # The Command key on macOS
+            if event.phase() != Qt.ScrollPhase.ScrollMomentum:
+                self.zoom(event.angleDelta().y(), event.position())
+        else:
+            return False
+        event.accept()
+        return True
+
     def wheelEvent(self, event):
+        if (event.phase() in self.TRACKPAD_PHASES
+                and self.trackpad_scroll_event(event)):
+            return
+
         action, inverted\
             = self.keyboard_settings.mousewheel_action_for_event(event)
 
