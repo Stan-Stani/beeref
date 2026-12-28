@@ -19,6 +19,7 @@ from PyQt6 import QtCore
 
 from beeref import commands
 from beeref.fileio.errors import BeeFileIOError
+from beeref.fileio.guard import FileGuard
 from beeref.fileio.image import load_image, source_for
 from beeref.fileio.sql import SQLiteIO, is_bee_file
 from beeref.items import BeePixmapItem
@@ -31,24 +32,33 @@ __all__ = [
     'load_images',
     'ThreadedLoader',
     'BeeFileIOError',
+    'FileGuard',
 ]
 
 logger = logging.getLogger(__name__)
 
 
-def load_bee(filename, scene, worker=None):
+def load_bee(filename, scene, worker=None, guard=None):
     """Load BeeRef native file."""
     logger.info(f'Loading from file {filename}...')
+    if guard:
+        # Before reading, so that changes made while we load are noticed
+        guard.record()
     io = SQLiteIO(filename, scene, readonly=True, worker=worker)
-    return io.read()
+    result = io.read()
+    if guard and io.migrated:
+        guard.record()
+    return result
 
 
-def save_bee(filename, scene, create_new=False, worker=None):
+def save_bee(filename, scene, create_new=False, worker=None, guard=None):
     """Save BeeRef native file."""
     logger.info(f'Saving to file {filename}...')
     logger.debug(f'Create new: {create_new}')
     io = SQLiteIO(filename, scene, create_new, worker=worker)
     io.write()
+    if guard:
+        guard.record()
     logger.info('End save')
 
 

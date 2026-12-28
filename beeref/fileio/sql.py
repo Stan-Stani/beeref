@@ -96,6 +96,7 @@ class SQLiteIO:
         self.readonly = readonly
         self.worker = worker
         self.retry = False
+        self.migrated = False
 
     def __del__(self):
         self._close_connection()
@@ -163,6 +164,7 @@ class SQLiteIO:
                 self.ex(migration)
         self.write_meta()
         self.connection.commit()
+        self.migrated = True
         logger.debug('Migration finished')
 
     @property

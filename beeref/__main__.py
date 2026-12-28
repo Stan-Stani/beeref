@@ -123,6 +123,7 @@ def main():
     safe_timer(50, lambda: None)
 
     app.exec()
+    bee.view.release_file()
     del bee
     del app
     logger.debug('BeeRef closed')

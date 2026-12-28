@@ -69,6 +69,7 @@ def main_window(qtbot):
     main = BeeRefMainWindow(app)
     qtbot.addWidget(main)
     yield main
+    main.view.release_file()
 
 
 @pytest.fixture
